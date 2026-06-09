@@ -2,55 +2,21 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Run current config",
-            "type": "python",
+            "name": "Run ltx2.3-hw_lora_v1",
+            "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/run.py",
+
+            "program": "run.py",
             "args": [
-                "${file}"
+                "./output/ltx2.3-hw_lora_v1/.job_config.json"
             ],
             "env": {
                 "CUDA_LAUNCH_BLOCKING": "1",
-                "DEBUG_TOOLKIT": "1"
+                "CUDA_VISIBLE_DEVICES": "0",
+                "HF_HUB_ENABLE_HF_TRANSFER": "0"
             },
             "console": "integratedTerminal",
-            "justMyCode": false
-        },
-        {
-            "name": "Run current config (cuda:1)",
-            "type": "python",
-            "request": "launch",
-            "program": "${workspaceFolder}/run.py",
-            "args": [
-                "${file}"
-            ],
-            "env": {
-                "CUDA_LAUNCH_BLOCKING": "1",
-                "DEBUG_TOOLKIT": "1",
-                "CUDA_VISIBLE_DEVICES": "1"
-            },
-            "console": "integratedTerminal",
-            "justMyCode": false
-        },
-        {
-            "name": "Python: Debug Current File",
-            "type": "python",
-            "request": "launch",
-            "program": "${file}",
-            "console": "integratedTerminal",
-            "justMyCode": false
-        },
-        {
-            "name": "Python: Debug Current File (cuda:1)",
-            "type": "python",
-            "request": "launch",
-            "program": "${file}",
-            "console": "integratedTerminal",
-            "env": {
-                "CUDA_LAUNCH_BLOCKING": "1",
-                "CUDA_VISIBLE_DEVICES": "1"
-            },
-            "justMyCode": false
-        },
+            "justMyCode": true
+        }
     ]
 }

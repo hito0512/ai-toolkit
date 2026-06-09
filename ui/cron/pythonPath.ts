@@ -9,6 +9,7 @@ const isWindows = process.platform === 'win32';
 export const resolvePythonPath = (): string => {
   const candidates: string[] = [];
 
+  candidates.push('C:\\Anaconda3\\envs\\aitool\\python.exe');
   if (isWindows) {
     candidates.push(path.join(TOOLKIT_ROOT, '.venv', 'Scripts', 'python.exe'));
     candidates.push(path.join(TOOLKIT_ROOT, 'venv', 'Scripts', 'python.exe'));

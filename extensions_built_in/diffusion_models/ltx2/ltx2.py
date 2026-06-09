@@ -1,5 +1,6 @@
 from functools import partial
 import os
+import json
 from typing import List, Optional
 
 import torch
@@ -77,7 +78,7 @@ dit_prefix = "model.diffusion_model."
 vae_prefix = "vae."
 audio_vae_prefix = "audio_vae."
 vocoder_prefix = "vocoder."
-base_te_path = "Lightricks/gemma-3-12b-it-qat-q4_0-unquantized"
+base_te_path = "F:/huggingface_model/ltx2.3-lora/gemma-3-12b-it-qat-q4_0-unquantized"
 
 HF_TOKEN = os.getenv("HF_TOKEN", None)
 
@@ -244,6 +245,12 @@ class LTX2Model(BaseModel):
         model_path = self.model_config.name_or_path
         base_model_path = self.model_config.extras_name_or_path
 
+        # Set ltx_version based on architecture
+        if self.model_config.arch == "ltx2.3":
+            self.ltx_version = "2.3"
+        else:
+            self.ltx_version = "2.0"
+
         combined_state_dict = None
 
         self.print_and_status_update("Loading transformer")
@@ -263,17 +270,30 @@ class LTX2Model(BaseModel):
             )
 
         # if we have a safetensors file it is a mono checkpoint
+        # Use custom mmap-based loader to avoid safetensors Rust bug
+        from toolkit.safetensors_loader import load_and_dequantize_safetensors
         if os.path.exists(model_path) and model_path.endswith(".safetensors"):
-            combined_state_dict = load_file(model_path)
-            combined_state_dict = dequantize_state_dict(combined_state_dict)
+            combined_state_dict = load_and_dequantize_safetensors(model_path)
 
         if combined_state_dict is not None:
-            original_dit_ckpt = get_model_state_dict_from_combined_ckpt(
-                combined_state_dict, dit_prefix
-            )
+            # In-place extraction: pop only DIT keys, keep connector keys in combined_state_dict
+            import gc
+            original_dit_ckpt = {}
+            _prefix = dit_prefix if dit_prefix.endswith('.') else dit_prefix + '.'
+            _skip_prefixes = ('video_embeddings_connector', 'audio_embeddings_connector', 'transformer_1d_blocks', 'text_embedding_projection', 'connectors.', 'video_connector', 'audio_connector', 'text_proj_in')
+            for _k in list(combined_state_dict.keys()):
+                if _k.startswith(_prefix):
+                    _short = _k.removeprefix(_prefix)
+                    if _short.startswith(_skip_prefixes):
+                        continue  # keep connector keys in combined_state_dict
+                    original_dit_ckpt[_short] = combined_state_dict.pop(_k)
+            # combined_state_dict kept alive for text encoder loading below
+            gc.collect()
             transformer = convert_ltx2_transformer(
                 original_dit_ckpt, version=self.ltx_version
             )
+            del original_dit_ckpt
+            gc.collect()
             transformer = transformer.to(dtype)
         else:
             transformer_path = model_path
@@ -294,6 +314,7 @@ class LTX2Model(BaseModel):
         if self.model_config.quantize:
             self.print_and_status_update("Quantizing Transformer")
             quantize_model(self, transformer)
+            transformer.to('cpu')
             flush()
 
         if (
@@ -322,7 +343,14 @@ class LTX2Model(BaseModel):
         flush()
 
         self.print_and_status_update("Loading text encoder")
-        if (
+
+        # Load cached quantized text encoder if available
+        _te_cache_path = base_te_path + ".aitk_te_cache.pt"
+        if os.path.exists(_te_cache_path):
+            import torch
+            tokenizer = GemmaTokenizerFast.from_pretrained(base_te_path)
+            text_encoder = torch.load(_te_cache_path, map_location="cpu")
+        elif (
             self.model_config.te_name_or_path is not None
             and self.model_config.te_name_or_path.endswith(".safetensors")
         ):
@@ -406,20 +434,34 @@ class LTX2Model(BaseModel):
             text_encoder = Gemma3ForConditionalGeneration.from_pretrained(
                 self.model_config.te_name_or_path, dtype=dtype
             )
-        elif self.ltx_te_path is not None:
-            # pull from model specific te
-            tokenizer = GemmaTokenizerFast.from_pretrained(self.ltx_te_path)
-            text_encoder = Gemma3ForConditionalGeneration.from_pretrained(
-                self.ltx_te_path, dtype=dtype
-            )
         else:
-            # using combo hf repo
-            tokenizer = GemmaTokenizerFast.from_pretrained(
-                self.model_config.name_or_path, subfolder="tokenizer"
-            )
-            text_encoder = Gemma3ForConditionalGeneration.from_pretrained(
-                self.model_config.name_or_path, subfolder="text_encoder", dtype=dtype
-            )
+            # load text encoder using custom safetensors loader (no mmap, no page file issues)
+            from toolkit.safetensors_loader import load_and_dequantize_safetensors
+            _te_path = self.ltx_te_path if self.ltx_te_path is not None else base_te_path
+            tokenizer = GemmaTokenizerFast.from_pretrained(_te_path)
+            from accelerate import init_empty_weights
+            
+            # Load all safetensors shards from the directory
+            te_sd = {}
+            _idx_path = os.path.join(_te_path, 'model.safetensors.index.json')
+            if os.path.exists(_idx_path):
+                with open(_idx_path, 'r') as f:
+                    _index = json.load(f)
+                _shard_files = sorted(set(_index['weight_map'].values()))
+            else:
+                _shard_files = sorted(f for f in os.listdir(_te_path) if f.endswith('.safetensors'))
+            for _sf in _shard_files:
+                _sd = load_and_dequantize_safetensors(os.path.join(_te_path, _sf))
+                te_sd.update(_sd)
+            
+            with init_empty_weights():
+                text_encoder = Gemma3ForConditionalGeneration.from_config(
+                    Gemma3Config.from_pretrained(_te_path)
+                )
+            te_sd = {k: v.to(dtype) for k, v in te_sd.items()}
+            text_encoder.load_state_dict(te_sd, assign=True, strict=True)
+            del te_sd
+            flush()
 
         # remove the vision tower
         text_encoder.model.vision_tower = None
@@ -443,6 +485,12 @@ class LTX2Model(BaseModel):
                     text_encoder.model.language_model.base_model.embed_tokens
                 ],
             )
+
+        # Cache quantized text encoder
+        try:
+            torch.save(text_encoder, _te_cache_path)
+        except:
+            pass
 
         text_encoder.to(self.device_torch, dtype=dtype)
         flush()
